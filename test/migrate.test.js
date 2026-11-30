@@ -246,6 +246,16 @@ test('size classes: the CLI writes a profile with --generate-size-profile alone,
   assert.equal(fs.existsSync(other), false);
 });
 
+test('the CLI prints the version of package.json with --version and -v', () => {
+  const bin = fileURLToPath(new URL('../bin/blobshift.js', import.meta.url));
+  const { version } = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  for (const flag of ['--version', '-v']) {
+    const r = spawnSync(process.execPath, [bin, flag], { encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout, `${version}\n`);
+  }
+});
+
 test('ChunkWriter by size class: each object in the chunk of its class; each class closes at its own files, bytes and age', async () => {
   let now = 0;
   const { dir, w, closed } = writer({ classes: TWO_CLASSES, maxAgeMs: 60_000, now: () => now });

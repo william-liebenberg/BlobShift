@@ -1,17 +1,46 @@
 {
   "name": "blobshift",
   "version": "1.0.0",
-  "description": "Large-volume, append-only (delta) S3 to Azure Blob migration with the Azure SDK: server-side copies from presigned S3 URLs, started while the source is still being listed, with live progress, timestamped logs and retryable failure lists.",
+  "description": "Move whole Amazon S3 buckets to Azure Blob Storage, server to server: resumable, append-only, with delta migrations and a live dashboard.",
+  "keywords": [
+    "s3",
+    "azure",
+    "azure-blob-storage",
+    "migration",
+    "aws",
+    "cli",
+    "data-migration",
+    "cloud-migration",
+    "sync",
+    "copy"
+  ],
+  "author": "William Liebenberg",
+  "homepage": "https://github.com/william-liebenberg/BlobShift#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/william-liebenberg/BlobShift.git"
+  },
+  "bugs": {
+    "url": "https://github.com/william-liebenberg/BlobShift/issues"
+  },
   "type": "module",
   "bin": {
     "blobshift": "bin/blobshift.js"
   },
+  "files": [
+    "bin/",
+    "src/"
+  ],
   "engines": {
-    "node": ">=20.12"
+    "node": ">=22"
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "scripts": {
     "start": "node bin/blobshift.js",
-    "test": "node --test \"test/*.test.js\""
+    "test": "node --test \"test/*.test.js\"",
+    "prepublishOnly": "npm test"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1168.0",
@@ -19,6 +48,5 @@
     "@azure/storage-blob": "^12.34.0",
     "@clack/prompts": "^1.8.1"
   },
-  "license": "MIT",
-  "private": true
+  "license": "MIT"
 }

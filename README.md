@@ -1,23 +1,51 @@
-# BlobShift
+<p align="center">
+  <img src="https://raw.githubusercontent.com/william-liebenberg/BlobShift/main/docs/images/logo.svg" width="128" alt="BlobShift">
+</p>
+<h1 align="center">BlobShift</h1>
+<p align="center"><b>Move whole Amazon S3 buckets to Azure Blob Storage — server to server, resumable, append-only.</b></p>
+<p align="center">
+  <a href="https://www.npmjs.com/package/blobshift"><img src="https://img.shields.io/npm/v/blobshift" alt="npm"></a>
+  <a href="https://github.com/william-liebenberg/BlobShift/actions/workflows/ci.yml"><img src="https://github.com/william-liebenberg/BlobShift/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <img src="https://img.shields.io/node/v/blobshift" alt="node">
+  <a href="LICENSE"><img src="https://img.shields.io/npm/l/blobshift" alt="MIT"></a>
+</p>
+<p align="center">
+  <a href="#quick-start">Quick start</a> · <a href="#features">Features</a> · <a href="#how-it-works">How it works</a> · <a href="docs/how-it-works.md">Docs</a>
+</p>
 
-Shift entire Amazon S3 buckets to Azure Blob Storage at full speed: server to server, every object intact.
-Azure pulls each object from a presigned S3 URL, so the data never passes through your machine.
-Copying starts while the bucket is still being listed, every run can be stopped and continued,
-and delta migrations keep the target in sync until you cut over.
+```sh
+npx blobshift
+```
+
+## Why BlobShift
+
+Azure pulls each object straight from a presigned S3 URL, so the data never passes through your machine.
+Copying starts while the bucket is still being listed, and every run can be stopped and continued.
+Delta migrations then keep the target in sync until you cut over.
 
 ## Features
 
 - **Server-side copies**: Put Blob From URL, and Put Block From URL for large objects; your machine only sends requests.
 - **Copy while listing**: the listing is cut into chunks, and each chunk is copied as soon as it is closed.
 - **Append-only and safe**: existing blobs are never replaced (unless you ask for it), and a migration never deletes anything.
-- **Benchmarks**: upload generated files that follow the size classes to a new S3 prefix, migrate them and measure the throughput.
 - **Resumable**: stop with Ctrl+C or reboot, then continue where it left off; failed files are retried.
 - **Delta migrations**: copy only what changed since the last run, repeatedly, until you are ready to cut over.
 - **Live dashboard**: a step-by-step wizard and a full-screen progress view, plus timestamped logs.
+- **Benchmarks**: upload generated files that follow the size classes to a new S3 prefix, migrate them and measure the throughput.
+
+## How it works
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/william-liebenberg/BlobShift/main/docs/images/how-it-works.svg" alt="BlobShift lists the bucket into chunks and asks Azure to copy each object from a presigned S3 URL; Azure pulls the bytes directly from S3" width="800">
+</p>
+
+BlobShift lists the bucket with ListObjectsV2 into chunks and, for each object of a closed chunk, asks Azure to copy
+it from a presigned S3 URL. Each migration is recorded in a folder of its own, so it can be stopped, continued and
+followed by delta migrations; [How it works](docs/how-it-works.md) explains the details.
 
 ## Requirements
 
-- Node.js 20.12 or later.
+- Node.js 22 or later.
 - AWS keys with `s3:ListBucket` and `s3:GetObject` on the source bucket.
 - For a benchmark only: `s3:PutObject` and `s3:AbortMultipartUpload` on the bucket it uploads to, and optionally
   `s3:DeleteObject` to delete the uploaded objects at the end. Use separate keys for benchmarks.
@@ -25,21 +53,43 @@ and delta migrations keep the target in sync until you cut over.
 
 ## Install
 
+Run it without installing:
+
 ```sh
-npm install -g github:william-liebenberg/blobshift
+npx blobshift --help
+```
+
+Or install it globally:
+
+```sh
+npm install -g blobshift
 blobshift --help
 ```
 
-Or from a clone:
+Or run it from a clone:
 
 ```sh
-git clone https://github.com/william-liebenberg/blobshift.git
-cd blobshift
+git clone https://github.com/william-liebenberg/BlobShift.git
+cd BlobShift
 npm install
 node bin/blobshift.js --help
 ```
 
 ## Quick start
+
+Bash:
+
+```sh
+export AWS_ACCESS_KEY_ID="..."
+export AWS_SECRET_ACCESS_KEY="..."
+export BLOBSHIFT_TARGET_SAS_URL="https://<account>.blob.core.windows.net/<container>?<sas>"
+
+blobshift            # step-by-step wizard with a live dashboard
+# or, without the wizard:
+blobshift migrate --source-bucket my-bucket --source-prefix data/2024
+```
+
+PowerShell:
 
 ```powershell
 $env:AWS_ACCESS_KEY_ID     = "..."
@@ -121,6 +171,7 @@ The main options; run `blobshift --help` for all of them.
 | `--stop-after inventory` | List and analyse the source, copy nothing. |
 | `--output-dir <dir>` | Where migration folders go (default `./runs`). |
 | `--dry-run` | Print what would be done without doing it. |
+| `-v`, `--version` | Print the version of BlobShift. |
 
 ## Exit codes
 
@@ -134,28 +185,25 @@ Copies are append-only by default, and a migration never deletes anything at the
 the only command that writes to S3: it writes only new objects under a new prefix, never replaces one, and deletes
 only the objects it uploaded, after you confirm it (or with `--delete-after`).
 
-## Status
+To report a vulnerability, see [SECURITY.md](SECURITY.md).
+
+## Project status
 
 BlobShift is covered by unit and end-to-end tests with in-memory fakes of S3 and Azure Blob Storage. It has not yet
 been run at production scale against real S3 and Azure. Before a large migration, try it on a small prefix, and run
 `--stop-after inventory` first to see what the bucket holds.
 
-## Learn more
+## Documentation
 
 [How it works](docs/how-it-works.md): chunks and size classes, how each object is copied, failures and retries, the
 migration folder, delta migrations and cutover, the dashboard, benchmarks, and tuning and limits.
+Changes of each version are in the [changelog](CHANGELOG.md).
 
 ## Contributing
 
-```sh
-git clone https://github.com/william-liebenberg/blobshift.git
-cd blobshift
-npm install
-npm test
-```
-
-The tests use no network: S3 and the blob container are in-memory fakes in [`test/fakes.js`](test/fakes.js).
-Issues and pull requests are welcome.
+Issues and pull requests are welcome. The tests use no network: S3 and the blob container are in-memory fakes in
+[`test/fakes.js`](test/fakes.js). [CONTRIBUTING.md](CONTRIBUTING.md) explains the setup and how changes are made;
+everyone taking part follows the [code of conduct](CODE_OF_CONDUCT.md).
 
 ## License
 

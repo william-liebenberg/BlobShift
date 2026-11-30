@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { readFileSync } from 'node:fs';
 import process from 'node:process';
 import { parseArgs } from 'node:util';
 import { listCommand, UsageError } from '../src/commands.js';
@@ -93,6 +94,7 @@ all commands:
   --output-dir <dir>          Where migration folders and state.json go (default ./runs)
   --dry-run                   Print what would be done without doing it
   -y, --yes                   Continue the latest migration without asking
+  -v, --version               Print the version of blobshift
   -h, --help
 
 Exit codes: 0 ok, 1 completed with failed files, 2 failed, 64 usage error, 130 interrupted.
@@ -128,6 +130,7 @@ const options = {
   'delete-after': { type: 'boolean' },
   yes: { type: 'boolean', short: 'y' },
   help: { type: 'boolean', short: 'h' },
+  version: { type: 'boolean', short: 'v' },
 };
 
 const COMMANDS = { list: listCommand, migrate: migrateCommand, benchmark: benchmarkCommand };
@@ -144,6 +147,11 @@ async function main() {
   const [name] = parsed.positionals;
   if (parsed.values.help) {
     process.stdout.write(HELP);
+    return EXIT.OK;
+  }
+  if (parsed.values.version) {
+    const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+    process.stdout.write(`${version}\n`);
     return EXIT.OK;
   }
   const profileFile = parsed.values['generate-size-profile'];
