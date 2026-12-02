@@ -66,6 +66,13 @@ npm install -g blobshift
 blobshift --help
 ```
 
+Or install it globally from GitHub:
+
+```sh
+npm install -g github:william-liebenberg/BlobShift
+blobshift --help
+```
+
 Or run it from a clone:
 
 ```sh
