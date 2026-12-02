@@ -43,10 +43,10 @@
     "prepublishOnly": "npm test"
   },
   "dependencies": {
-    "@aws-sdk/client-s3": "^3.1168.0",
-    "@aws-sdk/s3-request-presigner": "^3.1168.0",
+    "@aws-sdk/client-s3": "^3.1179.0",
+    "@aws-sdk/s3-request-presigner": "^3.1179.0",
     "@azure/storage-blob": "^12.34.0",
-    "@clack/prompts": "^1.8.1"
+    "@clack/prompts": "^1.9.0"
   },
   "license": "MIT"
 }
