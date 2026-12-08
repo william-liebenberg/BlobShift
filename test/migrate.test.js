@@ -11,7 +11,7 @@ import { UsageError } from '../src/errors.js';
 import { analyseInventory, analysisLines, s3Provider } from '../src/inventory.js';
 import { MigrationProgress, formatAggregate } from '../src/migration-view.js';
 import { collectCarried, listMigrations, migrateCommand, readMigration } from '../src/migration.js';
-import { archiveStatusOf, copyChunk, createCopier } from '../src/blob-copy.js';
+import { archiveStatusOf, codeOf, copyChunk, createCopier } from '../src/blob-copy.js';
 import { ThroughputMeter, throughputText } from '../src/throughput.js';
 import { readState, saveState, stateKey } from '../src/state.js';
 import { fakeContainer, fakeS3, httpError, PRESIGN_SECRET } from './fakes.js';
@@ -447,8 +447,9 @@ test('copier: Put Blob From URL with headers and valid metadata; append-only; S3
 
   // the blob exists: ignored, its content unchanged
   const before = container.blobs.get('data/a b.txt');
-  assert.equal((await copy({ path: 'a b.txt' })).result, 'ignored');
+  assert.deepEqual(await copy({ path: 'a b.txt' }), { result: 'ignored', bytes: 0, invalidMetadata: ['original-filename'] }, 'BlobAlreadyExists: no check');
   assert.equal(container.blobs.get('data/a b.txt'), before);
+  assert.ok(!container.requests.some((r) => r.request === 'properties'));
 
   assert.deepEqual(await copy({ path: 'gone' }), { result: 'missing', bytes: 0 });
   assert.equal((await copy({ path: 'empty' })).result, 'copied');
@@ -461,8 +462,9 @@ test('copier: --overwrite-modified writes an older blob again and ignores a newe
   container.seed('data/new.txt', { lastModified: '2026-03-01T00:00:00Z' });
   assert.equal((await copy({ path: 'old.txt' })).result, 'copied');
   assert.equal(container.blobs.get('data/old.txt').size, 5);
-  assert.equal((await copy({ path: 'new.txt' })).result, 'ignored');
+  assert.deepEqual(await copy({ path: 'new.txt' }), { result: 'ignored', bytes: 0, invalidMetadata: [] }, 'ConditionNotMet: no check');
   assert.equal(container.blobs.get('data/new.txt').from, 'seed');
+  assert.ok(!container.requests.some((r) => r.request === 'properties'));
   assert.deepEqual(container.requests.filter((r) => r.name === 'data/old.txt').map((r) => Object.keys(r.conditions)), [['ifNoneMatch'], ['ifUnmodifiedSince']]);
 });
 
@@ -520,6 +522,37 @@ test('copier: a presigned URL longer than 2 KiB is sent to Azure', async () => {
   assert.equal((await copy({ path: 'a.txt' })).result, 'copied');
   assert.deepEqual(container.requests.map((r) => r.request), ['put']); // one Put Blob From URL
   assert.equal(container.blobs.get('data/a.txt').size, 10);
+});
+
+/** The error AWS SDK v3 makes of an S3 error response without a body (a HEAD). */
+const unknownS3Error = (status) => Object.assign(new Error('UnknownError'), { name: 'Unknown', $metadata: { httpStatusCode: status } });
+/** A CannotVerifyCopySource of Azure, with what S3 answered it. */
+const cannotVerify = () => Object.assign(httpError(409, 'CannotVerifyCopySource'), { details: { errorCode: 'CannotVerifyCopySource', copySourceStatusCode: 403, copySourceErrorCode: 'AccessDenied' } });
+
+test('copier: a 409 or 412 is ignored only when the blob exists; otherwise the object fails, its request named', async () => {
+  const { container, copy } = copier({ 'data/a.txt': { size: 10 }, 'data/b.txt': { size: 10 }, 'data/big.bin': { size: 25 }, 'data/big2.bin': { size: 25 } }, { blockSize: 10 });
+  container.fail = (name, request) => (name === 'data/a.txt' ? cannotVerify() : name === 'data/b.txt' ? httpError(409, 'SomeOtherCode') : null);
+  await assert.rejects(copy({ path: 'a.txt' }), { code: 'CannotVerifyCopySource', operation: 'Put Blob From URL', statusCode: 409 });
+  assert.deepEqual(container.requests.filter((r) => r.name === 'data/a.txt').map((r) => r.request), ['put', 'properties'], 'not there: a failure');
+
+  container.seed('data/b.txt');
+  assert.deepEqual(await copy({ path: 'b.txt' }), { result: 'ignored', bytes: 0, invalidMetadata: [], ignoredCode: '409 SomeOtherCode (Put Blob From URL)' });
+
+  // Put Block List: a 412 of another code, the blob still missing (a failure), then written meanwhile (ignored)
+  container.fail = (name, request) => (request === 'commit' && name === 'data/big.bin' ? httpError(412, 'SomeOtherCode') : null);
+  await assert.rejects(copy({ path: 'big.bin' }), { code: 'SomeOtherCode', operation: 'Put Block List' });
+  container.fail = (name, request) => (request === 'commit' ? (container.seed(name), httpError(412, 'SomeOtherCode')) : null);
+  assert.equal((await copy({ path: 'big2.bin' })).ignoredCode, '412 SomeOtherCode (Put Block List)');
+});
+
+test('codeOf: the error code, else a name that is not a placeholder, else HTTP<status>', () => {
+  assert.equal(codeOf(unknownS3Error(403)), 'HTTP403');
+  assert.equal(codeOf(Object.assign(new Error('x'), { name: 'UnknownError', $metadata: { httpStatusCode: 503 } })), 'HTTP503');
+  assert.equal(codeOf(Object.assign(new Error('x'), { name: '400', $metadata: { httpStatusCode: 400 } })), 'HTTP400');
+  assert.equal(codeOf(Object.assign(new Error('x'), { name: 'RestError', statusCode: 500 })), 'HTTP500');
+  assert.equal(codeOf(Object.assign(new Error('x'), { name: 'SlowDown', $metadata: { httpStatusCode: 503 } })), 'SlowDown');
+  assert.equal(codeOf(httpError(409, 'BlobAlreadyExists')), 'BlobAlreadyExists');
+  assert.equal(codeOf(new Error('x')), 'Error');
 });
 
 test('ThroughputMeter: 10 s windows (empty ones at 0, the incomplete last one left out) and per-object rates', () => {
@@ -581,10 +614,10 @@ test('copyChunk: counts, failed list without query strings, log with the invalid
   assert.deepEqual([report.outcome, report.copied, report.ignored, report.missing, report.failed, report.bytesCopied], ['partial', 2, 1, 1, 1, 5]);
   assert.equal(report.throughput.objects.count, 2, 'the copied objects alone: a.txt and d.txt');
   assert.ok(report.throughput.seconds > 0 && report.throughput.bytesPerSecond > 0 && !report.throughput.windows, JSON.stringify(report.throughput));
-  assert.deepEqual(failures, [['b c.txt', 'AuthorizationFailure']]);
+  assert.deepEqual(failures, [['b c.txt', 'AuthorizationFailure (Put Blob From URL)']]);
   assert.deepEqual(snapshots.at(-1), { copied: 2, ignored: 1, missing: 1, archived: 0, failed: 1, bytesDone: 15, bytesTotal: 15, filesTotal: 5 });
   assert.equal(report.files.archived, null);
-  assert.deepEqual(readLines(report.files.failed).map((l) => JSON.parse(l)), [{ relativePath: 'b c.txt', src: `${SOURCE_BASE}/b%20c.txt`, dst: `${DEST_BASE}/b%20c.txt`, errorCode: 'AuthorizationFailure', size: 2 }]);
+  assert.deepEqual(readLines(report.files.failed).map((l) => JSON.parse(l)), [{ relativePath: 'b c.txt', src: `${SOURCE_BASE}/b%20c.txt`, dst: `${DEST_BASE}/b%20c.txt`, errorCode: 'AuthorizationFailure', operation: 'Put Blob From URL', httpStatus: 403, size: 2 }]);
   const log = fs.readFileSync(report.files.log, 'utf8');
   assert.match(log, /metadata left out \(not a valid Azure metadata name\): bad-name/);
   assert.match(log, /missing at the source .*gone\.txt/);
@@ -594,6 +627,34 @@ test('copyChunk: counts, failed list without query strings, log with the invalid
   assert.deepEqual(manifest.throughput, report.throughput);
   assert.ok(!/X-Amz|PRESIGN/.test(log + fs.readFileSync(report.files.failed, 'utf8')));
   assert.equal(s3.heads.length, 5);
+});
+
+test('copyChunk: a failure records its request, HTTP status and source status; an ignore that needed a check is logged', async () => {
+  const { s3, container, copy } = copier({ 'data/denied.txt': { size: 1 }, 'data/source.txt': { size: 2 }, 'data/there.txt': { size: 3 } });
+  const head = s3.headObject;
+  s3.headObject = (key, o) => (key === 'data/denied.txt' ? Promise.reject(unknownS3Error(403)) : head(key, o));
+  container.seed('data/there.txt');
+  container.fail = (name) => (name === 'data/source.txt' ? cannotVerify() : name === 'data/there.txt' ? httpError(409, 'SomeOtherCode') : null);
+  const failures = [];
+  const report = await copyChunk({
+    records: [{ path: 'denied.txt', size: 1 }, { path: 'source.txt', size: 2 }, { path: 'there.txt', size: 3 }],
+    concurrency: 1,
+    copy,
+    runDir: path.join(tmp('chunk'), 'run'),
+    sourceBase: SOURCE_BASE,
+    destBase: DEST_BASE,
+    onFailure: (p, label) => failures.push([p, label]),
+  });
+  assert.deepEqual([report.outcome, report.copied, report.ignored, report.failed], ['partial', 0, 1, 2]);
+  assert.deepEqual(failures, [['denied.txt', 'HTTP403 (S3 HeadObject)'], ['source.txt', 'CannotVerifyCopySource (Put Blob From URL)']]);
+  assert.deepEqual(readLines(report.files.failed).map((l) => { const { src, dst, ...f } = JSON.parse(l); return f; }), [
+    { relativePath: 'denied.txt', errorCode: 'HTTP403', operation: 'S3 HeadObject', httpStatus: 403, size: 1 },
+    { relativePath: 'source.txt', errorCode: 'CannotVerifyCopySource', operation: 'Put Blob From URL', httpStatus: 409, sourceStatus: 403, sourceErrorCode: 'AccessDenied', size: 2 },
+  ]);
+  const log = fs.readFileSync(report.files.log, 'utf8');
+  assert.match(log, /ERROR denied\.txt: HTTP403 \(S3 HeadObject, HTTP 403\): UnknownError/);
+  assert.match(log, /ERROR source\.txt: CannotVerifyCopySource \(Put Blob From URL, HTTP 409, source HTTP 403 AccessDenied\): /);
+  assert.match(log, /WARN  ignored after 409 SomeOtherCode \(Put Blob From URL\): the blob exists: there\.txt/);
 });
 
 test('copyChunk: objects in an archive tier are counted, logged and listed in archived-<ts>.jsonl; the attempt is a success', async () => {
@@ -798,6 +859,33 @@ test('migrate: failed files are tried again alone; a chunk out of attempts is ex
   assert.equal(d.carried.inListing, 1);
   assert.equal(second.container.writeCount.get('data/f005.bin'), 1);
   assert.ok(second.container.blobs.has('data/g-new.bin'));
+});
+
+test('migrate: an S3 error without a body, then a 409 that is not "exists", leave the chunk exhausted; a delta carries the file', async () => {
+  const { base, s3, container, migrationDir } = setup(many(3), { pageSize: 10 });
+  const head = s3.headObject;
+  let denied = 1;
+  s3.headObject = (key, o) => (key === 'data/f002.bin' && denied-- > 0 ? Promise.reject(unknownS3Error(403)) : head(key, o));
+  container.fail = (name) => (name === 'data/f002.bin' ? cannotVerify() : null);
+  assert.equal(await migrateCommand({ ...base, chunkFiles: '10', maxAttempts: '2' }, sink()), 1);
+  const mdir = migrationDir();
+  const m = readMigration(mdir);
+  assert.deepEqual(m.chunks.map((c) => [c.status, c.lastOutcome, c.attempts, c.ignored, c.failed]), [['exhausted', 'partial', 2, 0, 1]]);
+  const failed = m.chunks[0].runs.map((run) => {
+    const dir = path.join(mdir, run);
+    const file = fs.readdirSync(dir).find((f) => /^failed-.*\.jsonl$/.test(f));
+    const { errorCode, operation } = JSON.parse(readLines(path.join(dir, file))[0]);
+    return [errorCode, operation];
+  });
+  assert.deepEqual(failed, [['HTTP403', 'S3 HeadObject'], ['CannotVerifyCopySource', 'Put Blob From URL']]);
+  assert.ok(!container.blobs.has('data/f002.bin'));
+
+  container.fail = () => null;
+  assert.equal(await migrateCommand({ ...base, lastCopyDate: 'auto' }, sink()), 0);
+  const delta = migrationDir();
+  const d = readMigration(delta);
+  assert.deepEqual(readChunkRecords(path.join(delta, d.chunks.find((c) => c.carried).list)).map((r) => r.path), ['f002.bin']);
+  assert.ok(container.blobs.has('data/f002.bin'));
 });
 
 test('migrate: Ctrl+C during the listing; continuing lists again after the last closed chunk and every key is in one chunk', async () => {

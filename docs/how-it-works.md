@@ -129,12 +129,39 @@ Each object ends as one of:
 | Result | Meaning |
 | --- | --- |
 | *copied* | Written to the target. |
-| *ignored* | Already at the target (append-only), or not newer with `--overwrite-modified`. |
+| *ignored* | The blob exists: append-only, or not newer with `--overwrite-modified`. Azure refuses the conditional write with `BlobAlreadyExists` or `ConditionNotMet`. Azure also returns 409 and 412 for other reasons, so any other 409 or 412 counts as ignored only when a Get Blob Properties finds the blob; that case is logged as a `WARN` line with Azure's code. |
 | *missing* | The S3 HEAD returned 404: deleted after the listing. Not retried. |
 | *archived* | The S3 HEAD returned an `ArchiveStatus` (`ARCHIVE_ACCESS`, `DEEP_ARCHIVE_ACCESS`): in an archive tier of S3 Intelligent-Tiering, and not restored, so it cannot be read. Not copied, not retried; recorded in the attempt's `archived-<ts>.jsonl`. |
 | *failed* | Any other error, after the SDKs' own retries. Recorded in the attempt's `failed-<ts>.jsonl`. |
 
 One failed object does not fail the others.
+
+> [!NOTE]
+> BlobShift 1.0.0 counted every 409 or 412 of Azure as *ignored*, so an object whose copy Azure refused for another
+> reason was neither retried nor carried by a delta, and nothing recorded it. To find and copy such objects, run a new
+> **full** migration of the same source and target (`migrate --source-bucket ...` without `--last-copy-date`, or a full
+> migration in the wizard). It is append-only: blobs that exist are ignored with `BlobAlreadyExists`, and the missing
+> ones are copied or fail with their real error. It lists the whole bucket and costs a HEAD and a conditional request
+> per object.
+
+Each line of `failed-<ts>.jsonl` has the object's `relativePath`, `src`, `dst` and `size`, and what failed:
+
+- `errorCode`: the service's error code, or `HTTP<status>` when it sent none (S3 sends no body with a `HeadObject`
+  error).
+- `operation`: the request that failed: `S3 HeadObject`, `Put Blob From URL`, `Put Blob` (an empty object),
+  `Get Blob Properties`, `Put Block From URL` or `Put Block List`.
+- `httpStatus`: its HTTP status.
+- `sourceStatus` and `sourceErrorCode`: for a copy source Azure could not read, what S3 answered Azure.
+
+The `ERROR` line of `copy-<ts>.log` says the same, and the dashboards group failures by code and request, such as
+`HTTP403 (S3 HeadObject)`. Common failures:
+
+| Code (request) | Usual cause |
+| --- | --- |
+| `HTTP403 (S3 HeadObject)` | The credentials cannot read that key: a bucket policy on a prefix, an object owned by another account, or KMS. |
+| `HTTP400 (S3 HeadObject)` | The object is encrypted with SSE-C: it cannot be read through a presigned URL. |
+| `HTTP503 (S3 HeadObject)` | S3 throttling (SlowDown): copy fewer objects at once. |
+| `CannotVerifyCopySource` | Azure could not read the presigned URL; `sourceStatus` and `sourceErrorCode` give S3's answer. |
 
 ## Failures, retries and Ctrl+C
 
@@ -275,7 +302,7 @@ panel (green for success, yellow for failed files or an interrupt, red for a fai
  overall   ██████████████████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░  23.9%    44.10 TiB / 184.20 TiB+
  speed     1.62 GiB/s  ▂▃▅▆▇▇▆▇   average 1.40 GiB/s   ETA after listing
  listing   3,100,000 objects listed · 190 chunks so far
- objects   copied 3,012,554 · ignored 0 · missing 0 · failed 3        errors AuthorizationFailure 3
+ objects   copied 3,012,554 · ignored 0 · missing 0 · failed 3        errors HTTP403 (S3 HeadObject) 3
  chunks    ✔ 42 done · ▶ 3 running · 144 pending · ✖ 1 out of attempts
 ── Chunks being copied (4 workers) ────────────────────────────────────────────────────────────────────────
  1 ▶ 00013 very-small ███████████░░░░  71%   71,012 / 100,000 obj    612 MiB / 860 MiB    12.3 MiB/s  try 1
@@ -294,7 +321,7 @@ panel (green for success, yellow for failed files or an interrupt, red for a fai
  03:14:09  chunk 00012 (medium) success   copied 10,000  ignored 0  failed 0   640 GiB  41m 3s
  03:14:09  chunk 00012 (medium) throughput 266.08 MiB/s (10 s min 0 B/s, max 1.12 GiB/s; per objec…x 61.00 MiB/s)
  03:14:09  chunk 00013 (very-small) started
- 03:14:12  ✖ chunk 00015  AuthorizationFailure  data/2024/big file.bin
+ 03:14:12  ✖ chunk 00015  HTTP403 (S3 HeadObject)  data/2024/big file.bin
  03:14:20  WARN chunk 00014: S3 SlowDown, retrying
 ```
 

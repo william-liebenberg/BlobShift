@@ -24,7 +24,7 @@ test('copy processes: copies are spread over the processes; a failure keeps its 
     assert.deepEqual(new Set(done.map((d) => d.result)), new Set(['copied']));
     assert.equal(new Set(done.map((d) => d.pid)).size, 2);
     assert.ok(!done.some((d) => d.pid === process.pid));
-    await assert.rejects(copiers.copy({ path: 'fail', size: 1 }), { message: 'The specified container does not exist.', code: 'ContainerNotFound' });
+    await assert.rejects(copiers.copy({ path: 'fail', size: 1 }), { message: 'The specified container does not exist.', code: 'ContainerNotFound', operation: 'Put Blob From URL', statusCode: 404 });
   } finally {
     await copiers.close();
   }
@@ -38,7 +38,8 @@ test('copy processes: copyChunk records their copies and failures, and an abort 
     assert.equal(report.outcome, 'partial');
     assert.equal(report.copied, 5);
     assert.equal(report.failed, 1);
-    assert.match(fs.readFileSync(report.files.failed, 'utf8'), /"errorCode":"ContainerNotFound"/);
+    const { errorCode, operation, httpStatus } = JSON.parse(fs.readFileSync(report.files.failed, 'utf8'));
+    assert.deepEqual([errorCode, operation, httpStatus], ['ContainerNotFound', 'Put Blob From URL', 404]);
 
     const abort = new AbortController();
     const interrupted = copyChunk({ records: [{ path: 'wait', size: 1 }], concurrency: 1, signal: abort.signal, copy: copiers.copy, runDir, sourceBase: 's', destBase: 'd' });
