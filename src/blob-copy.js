@@ -17,7 +17,7 @@ import { ThroughputMeter, throughputText } from './throughput.js';
  *
  * An object ends as `copied`, `ignored` (the blob exists: append-only, or newer with --overwrite-modified), `missing`
  * (S3 HEAD 404: deleted after the listing), `archived` (in an archive class or tier and not restored, see archiveStatusOf)
- * or failed (an error with a `code`, recorded in the failed list).
+ * or failed (an error, recorded in the failed list with its code, request and HTTP status, see failureOf).
  */
 
 const MiB = 2 ** 20;
@@ -28,9 +28,61 @@ const BLOCKS_AT_ONCE = 8;
 const METADATA_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/; // a C# identifier, as Azure requires
 
 const statusOf = (err) => err?.statusCode ?? err?.$metadata?.httpStatusCode;
-export const codeOf = (err) => err?.code ?? err?.details?.errorCode ?? (err?.name && err.name !== 'Error' ? err.name : undefined) ?? (statusOf(err) ? `HTTP${statusOf(err)}` : 'Error');
-/** The blob exists (If-None-Match: *), or is newer than the source (If-Unmodified-Since). */
-const isConditionFailure = (err) => statusOf(err) === 412 || statusOf(err) === 409 || ['ConditionNotMet', 'BlobAlreadyExists'].includes(codeOf(err));
+/**
+ * The names an SDK gives an error it knows nothing of, which say less than its HTTP status: AWS SDK v3 names an error
+ * response without a body (a HEAD) `Unknown` (message `UnknownError`); RestError is the class of every Azure error.
+ */
+const placeholderName = (name) => !name || ['Error', 'Unknown', 'UnknownError', 'RestError'].includes(name) || /^\d+$/.test(name);
+/** The code of an error: the service's error code, else its name, else `HTTP<status>`. */
+export const codeOf = (err) => err?.code ?? err?.details?.errorCode ?? (placeholderName(err?.name) ? undefined : err.name) ?? (statusOf(err) ? `HTTP${statusOf(err)}` : 'Error');
+
+/**
+ * What the failed list records of an error, the fields it has: { errorCode, operation (the request that failed, see
+ * createCopier), httpStatus, sourceStatus, sourceErrorCode (what S3 answered Azure, for CannotVerifyCopySource) }.
+ * The error can be one rebuilt from errorData (copy-processes.js), with the same fields.
+ */
+export function failureOf(err) {
+  const f = {
+    errorCode: codeOf(err),
+    operation: err?.operation,
+    httpStatus: statusOf(err),
+    sourceStatus: err?.sourceStatus ?? err?.details?.copySourceStatusCode,
+    sourceErrorCode: err?.sourceErrorCode ?? err?.details?.copySourceErrorCode,
+  };
+  return Object.fromEntries(Object.entries(f).filter(([, v]) => v !== undefined && v !== null && v !== ''));
+}
+
+/** The label of a failure, by which the dashboards group them: `HTTP403 (S3 HeadObject)`. */
+export const failureLabel = (f) => (f.operation ? `${f.errorCode} (${f.operation})` : f.errorCode);
+
+/** The request an error comes from, named in it (`err.operation`) unless it is already. */
+const tagged = (operation, promise) =>
+  promise.catch((err) => {
+    if (err && typeof err === 'object') err.operation ??= operation;
+    throw err;
+  });
+
+/** The codes of a write refused by its condition because the blob exists: If-None-Match: *, and If-Unmodified-Since. */
+const EXISTS = new Set(['BlobAlreadyExists', 'ConditionNotMet']);
+
+/**
+ * Whether a write refused with `err` was refused because the blob exists: false (any other error: a failure), true (a
+ * code of EXISTS), or, for another 409 or 412 when the blob turns out to exist, the error as `409 SomeCode (Put Blob
+ * From URL)`, which copyChunk logs. Azure returns 409 for other reasons too (CannotVerifyCopySource, a source without a
+ * valid Content-Length), so a 409 or 412 alone is not proof.
+ */
+async function refusedBecauseExists(err, blob, signal) {
+  const status = statusOf(err);
+  if (status !== 409 && status !== 412) return false;
+  if (EXISTS.has(codeOf(err))) return true;
+  try {
+    await tagged('Get Blob Properties', blob.getProperties({ abortSignal: signal }));
+  } catch (e) {
+    if (statusOf(e) === 404) return false;
+    throw e;
+  }
+  return `${status} ${codeOf(err)}${err.operation ? ` (${err.operation})` : ''}`;
+}
 
 /** The content headers of a HEAD response, as the blob's HTTP headers. */
 export function headersFrom(head) {
@@ -107,8 +159,10 @@ export const targetDirectory = (target) => new URL(target.base).pathname.split('
 
 /**
  * The function that copies one object: `copy(record, { signal })` resolves to `{ result, bytes, invalidMetadata }`
- * (`{ result: 'archived', bytes: 0, archiveStatus }` for an object in an archive tier, not copied) or rejects with the
- * error of S3 or Azure.
+ * (`{ result: 'archived', bytes: 0, archiveStatus }` for an object in an archive tier, not copied; `ignoredCode` with an
+ * `ignored` result that needed a check, see refusedBecauseExists) or rejects with the error of S3 or Azure, which
+ * names its request in `err.operation`: S3 HeadObject, Put Blob From URL, Put Blob (an empty object), Get Blob
+ * Properties, Put Block From URL or Put Block List.
  *   s3          see src/s3.js (headObject, presignGet)
  *   container   a ContainerClient (or a fake with getBlockBlobClient)
  *   prefix      the source prefix: the S3 key is `<prefix>/<path>`; the blob name is `<directory>/<prefix>/<path>`
@@ -119,7 +173,7 @@ export function createCopier({ s3, container, directory = '', prefix = '', block
 
   return async function copy(record, { signal } = {}) {
     const key = keyOf(record.path);
-    const head = await s3.headObject(key, { signal });
+    const head = await tagged('S3 HeadObject', s3.headObject(key, { signal }));
     if (!head) return { result: 'missing', bytes: 0 };
     const archiveStatus = archiveStatusOf(head);
     if (archiveStatus) return { result: 'archived', bytes: 0, archiveStatus };
@@ -129,11 +183,17 @@ export function createCopier({ s3, container, directory = '', prefix = '', block
     const sourceModified = head.LastModified ? new Date(head.LastModified) : null;
     const base = { blobHTTPHeaders: headersFrom(head), metadata, abortSignal: signal };
     const done = (result) => ({ result, bytes: result === 'copied' ? size : 0, invalidMetadata: invalid });
+    /** A write refused with `err`: ignored when the blob exists, else `err` is thrown. */
+    const ignoredAfter = async (err) => {
+      const exists = await refusedBecauseExists(err, blob, signal);
+      if (!exists) throw err;
+      return exists === true ? done('ignored') : { ...done('ignored'), ignoredCode: exists };
+    };
 
     const write = async (conditions) => {
       const options = { ...base, conditions };
-      if (size === 0) await blob.upload('', 0, options);
-      else await blob.syncUploadFromURL(await s3.presignGet(key), { ...options, copySourceBlobProperties: false });
+      if (size === 0) await tagged('Put Blob', blob.upload('', 0, options));
+      else await tagged('Put Blob From URL', blob.syncUploadFromURL(await s3.presignGet(key), { ...options, copySourceBlobProperties: false }));
     };
 
     if (size <= blockSize) {
@@ -141,22 +201,21 @@ export function createCopier({ s3, container, directory = '', prefix = '', block
         await write({ ifNoneMatch: '*' });
         return done('copied');
       } catch (err) {
-        if (!isConditionFailure(err)) throw err;
+        const ignored = await ignoredAfter(err);
+        if (!overwriteModified || !sourceModified) return ignored;
       }
-      if (!overwriteModified || !sourceModified) return done('ignored');
       try {
         await write({ ifUnmodifiedSince: sourceModified }); // the blob is older than the source: written again
         return done('copied');
       } catch (err) {
-        if (isConditionFailure(err)) return done('ignored');
-        throw err;
+        return ignoredAfter(err);
       }
     }
 
     // In blocks: the blob is checked first, so nothing is staged for an object that is not written.
     let existing = null;
     try {
-      existing = await blob.getProperties({ abortSignal: signal });
+      existing = await tagged('Get Blob Properties', blob.getProperties({ abortSignal: signal }));
     } catch (err) {
       if (statusOf(err) !== 404) throw err;
     }
@@ -170,14 +229,13 @@ export function createCopier({ s3, container, directory = '', prefix = '', block
     const ids = [];
     for (let offset = 0, i = 0; offset < size; offset += each, i++) ids.push({ id: blockId(i), offset, count: Math.min(each, size - offset) });
     for (let i = 0; i < ids.length; i += BLOCKS_AT_ONCE) {
-      await Promise.all(ids.slice(i, i + BLOCKS_AT_ONCE).map(async (b) => blob.stageBlockFromURL(b.id, await s3.presignGet(key), b.offset, b.count, { abortSignal: signal })));
+      await Promise.all(ids.slice(i, i + BLOCKS_AT_ONCE).map(async (b) => tagged('Put Block From URL', blob.stageBlockFromURL(b.id, await s3.presignGet(key), b.offset, b.count, { abortSignal: signal }))));
     }
     try {
-      await blob.commitBlockList(ids.map((b) => b.id), { ...base, conditions });
+      await tagged('Put Block List', blob.commitBlockList(ids.map((b) => b.id), { ...base, conditions }));
       return done('copied');
     } catch (err) {
-      if (isConditionFailure(err)) return done('ignored');
-      throw err;
+      return ignoredAfter(err);
     }
   };
 }
@@ -185,12 +243,14 @@ export function createCopier({ s3, container, directory = '', prefix = '', block
 /**
  * Copies a chunk's records, `concurrency` at a time, and writes the attempt's files in `runDir`:
  *   run.json            `manifest` with the attempt's counters and outcome
- *   copy-<ts>.log       failed, missing and archived objects, invalid metadata names, the summary
- *   failed-<ts>.jsonl   { relativePath, src, dst, errorCode, size } per failed object (no query string: no secret)
+ *   copy-<ts>.log       failed, missing and archived objects, objects ignored after a check (see refusedBecauseExists),
+ *                       invalid metadata names, the summary
+ *   failed-<ts>.jsonl   { relativePath, src, dst, errorCode, operation?, httpStatus?, sourceStatus?, sourceErrorCode?,
+ *                       size } per failed object (see failureOf; no query string: no secret)
  *   archived-<ts>.jsonl { path, size, reason, storageClass?, lastModified? } per archived object (the lines of
  *                       chunks/skipped.jsonl, reason `archived (<ArchiveStatus or StorageClass>)`)
  * `onProgress({ copied, ignored, missing, archived, failed, bytesDone, bytesTotal, filesTotal })` is called as objects end (at most every
- * `intervalMs`) and at the end; `onFailure(path, errorCode)` for each failed object. `redact` cleans an error message before it is written.
+ * `intervalMs`) and at the end; `onFailure(path, label)` for each failed object (see failureLabel). `redact` cleans an error message before it is written.
  * The attempt's throughput (see throughput.js, timed with `now`) is in run.json, the log and the report.
  * Returns { outcome, copied, ignored, missing, archived, failed, bytesCopied, throughput, files: { log, failed, archived } }; outcome is success,
  * partial (some objects failed) or interrupted (`signal` aborted before every object ended); throughput is null when
@@ -236,13 +296,14 @@ export async function copyChunk({ records, concurrency, signal, copy, runDir, ma
       const size = Number(record.size) || 0;
       try {
         const began = now();
-        const { result, bytes, invalidMetadata = [], archiveStatus } = await copy(record, { signal });
+        const { result, bytes, invalidMetadata = [], archiveStatus, ignoredCode } = await copy(record, { signal });
         invalidMetadata.forEach((n) => invalidNames.add(n));
         counts[result]++;
         if (result === 'copied') {
           bytesCopied += bytes;
           meter.object(bytes, began, now());
         }
+        if (result === 'ignored' && ignoredCode) log('WARN', `ignored after ${ignoredCode}: the blob exists: ${record.path}`);
         if (result === 'missing') log('WARN', `missing at the source (deleted after the listing): ${record.path}`);
         if (result === 'archived') {
           log('WARN', `archived (${archiveStatus}, not restored): ${record.path}`);
@@ -252,13 +313,15 @@ export async function copyChunk({ records, concurrency, signal, copy, runDir, ma
         ended++;
       } catch (err) {
         if (signal?.aborted) break; // interrupted, not failed: copied again on the next attempt
-        const errorCode = codeOf(err);
+        const failure = failureOf(err);
         counts.failed++;
         counts.bytesDone += size;
         ended++;
-        failedLines.push(JSON.stringify({ relativePath: record.path, src: `${sourceBase}/${encoded(record.path)}`, dst: `${destBase}/${encoded(record.path)}`, errorCode, size }));
-        log('ERROR', `${record.path}: ${errorCode}: ${err?.message ?? err}`);
-        onFailure?.(record.path, errorCode);
+        failedLines.push(JSON.stringify({ relativePath: record.path, src: `${sourceBase}/${encoded(record.path)}`, dst: `${destBase}/${encoded(record.path)}`, ...failure, size }));
+        const source = [failure.sourceStatus && `HTTP ${failure.sourceStatus}`, failure.sourceErrorCode].filter(Boolean).join(' ');
+        const details = [failure.operation, failure.httpStatus && `HTTP ${failure.httpStatus}`, source && `source ${source}`].filter(Boolean).join(', ');
+        log('ERROR', `${record.path}: ${failure.errorCode}${details ? ` (${details})` : ''}: ${err?.message ?? err}`);
+        onFailure?.(record.path, failureLabel(failure));
       }
       if (logLines.length >= 100) flushLog();
       report();
