@@ -1,7 +1,7 @@
 import { fork } from 'node:child_process';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { codeOf } from './blob-copy.js';
+import { failureOf } from './blob-copy.js';
 
 /*
  * The copy of objects in child processes, so that small objects use more than one CPU core: the SDK work of each
@@ -17,10 +17,11 @@ import { codeOf } from './blob-copy.js';
  * containerFor and the other settings of createCopier) in its first message, so the SAS is never on a command line or
  * in an environment; the AWS credentials come from the environment it inherits. It makes its own S3 client and
  * ContainerClient and answers with serveCopies. The main process keeps the listing, migration.json, the files of each
- * attempt (copyChunk) and the view. A copy that fails rejects with an Error that has the message and the code (see
- * codeOf) of the process's error: what copyChunk records of it. A process that stops is fatal: `onFatal(error)` is
- * called, then its copies reject. Ctrl+C reaches the processes too: they leave it to the main process, which aborts the
- * copies; a process ends when the main process closes it or goes away.
+ * attempt (copyChunk) and the view. A copy that fails rejects with an Error that has the message, the code, the
+ * request, the HTTP status and the source fields (see failureOf) of the process's error: what copyChunk records of it.
+ * A process that stops is fatal: `onFatal(error)` is called, then its copies reject. Ctrl+C reaches the processes too:
+ * they leave it to the main process, which aborts the copies; a process ends when the main process closes it or goes
+ * away.
  */
 
 const PROCESS = fileURLToPath(new URL('./copy-process.js', import.meta.url));
@@ -31,7 +32,10 @@ export const defaultCopyProcesses = (parallel, cores = os.availableParallelism()
 const abortError = () => Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' });
 
 /** What a process sends back of an error: what copyChunk records of it. */
-const errorData = (err) => ({ message: err?.message ?? String(err), code: codeOf(err) });
+const errorData = (err) => {
+  const { errorCode, operation, httpStatus, sourceStatus, sourceErrorCode } = failureOf(err);
+  return { message: err?.message ?? String(err), code: errorCode, operation, statusCode: httpStatus, sourceStatus, sourceErrorCode };
+};
 
 /**
  * The side of a copy process: waits for `{ start: data }`, makes the copy with `makeCopy(data)` and sends

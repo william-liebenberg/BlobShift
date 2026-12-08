@@ -969,16 +969,16 @@ test('MigrationDashboard: warnings, errors and failed files go to the log panel;
   assert.ok(log > 0 && rows.slice(log).some((r) => /^ \d\d:\d\d:\d\d {2}WARN S3: slow down$/.test(r)), rows.join('\n'));
 
   const before = term.writes.length;
-  dash.failure(3, 'a/b.txt', 'AuthorizationFailure');
-  dash.failure(3, 'c.txt', 'AuthorizationFailure');
+  dash.failure(3, 'a/b.txt', 'HTTP403 (S3 HeadObject)');
+  dash.failure(3, 'c.txt', 'HTTP403 (S3 HeadObject)');
   dash.failure(4, 'd.txt');
   await flush();
   assert.equal(term.writes.length, before, 'recording alone draws nothing');
   dash.progress(AGGREGATE);
   await flush();
   const text = frameRows(unsync(term.writes.at(-1))).join('\n');
-  assert.ok(text.includes('✖ chunk 00003  AuthorizationFailure  a/b.txt') && text.includes('✖ chunk 00004  unknown  d.txt'), text);
-  assert.ok(text.includes('errors AuthorizationFailure 2 · unknown 1'), text);
+  assert.ok(text.includes('✖ chunk 00003  HTTP403 (S3 HeadObject)  a/b.txt') && text.includes('✖ chunk 00004  unknown  d.txt'), text);
+  assert.ok(text.includes('errors HTTP403 (S3 HeadObject) 2 · unknown 1'), text);
   assert.ok(text.indexOf('S3: slow down') < text.indexOf('d.txt'), 'the newest line last');
 
   for (let i = 0; i < 600; i++) dash.message('INFO', `line ${i}\nwith a line break`);
