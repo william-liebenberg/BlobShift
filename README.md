@@ -99,14 +99,52 @@ blobshift migrate --source-bucket my-bucket --source-prefix data/2024
 PowerShell:
 
 ```powershell
-$env:AWS_ACCESS_KEY_ID     = "..."
-$env:AWS_SECRET_ACCESS_KEY = "..."
+# Required for every S3 migration or source listing
+$env:AWS_ACCESS_KEY_ID = "<AWS access key>"
+$env:AWS_SECRET_ACCESS_KEY = "<AWS secret key>"
+
+# Required for migration and benchmark targets
+# Optional for source listings
 $env:BLOBSHIFT_TARGET_SAS_URL = "https://<account>.blob.core.windows.net/<container>?<sas>"
 
 blobshift            # step-by-step wizard with a live dashboard
 # or, without the wizard:
 blobshift migrate --source-bucket my-bucket --source-prefix data/2024
 ```
+
+For temporary AWS credentials, also set the session token:
+
+```powershell
+$env:AWS_SESSION_TOKEN = "<AWS session token>"
+```
+
+The `AWS_REGION` and `AWS_DEFAULT_REGION` variables can select a fallback AWS region.
+Proxy settings are also supported:
+
+```powershell
+$env:AWS_REGION = "<region>"
+$env:AWS_DEFAULT_REGION = "<region>"
+$env:HTTPS_PROXY = "http://proxy.example:8080"
+$env:HTTP_PROXY = "http://proxy.example:8080"
+$env:ALL_PROXY = "http://proxy.example:8080"
+```
+
+To set these variables persistently for the current Windows user:
+
+```powershell
+[Environment]::SetEnvironmentVariable("AWS_ACCESS_KEY_ID", "<AWS access key>", "User")
+[Environment]::SetEnvironmentVariable("AWS_SECRET_ACCESS_KEY", "<AWS secret key>", "User")
+[Environment]::SetEnvironmentVariable("AWS_SESSION_TOKEN", "<optional AWS session token>", "User")
+[Environment]::SetEnvironmentVariable("BLOBSHIFT_TARGET_SAS_URL", "https://<account>.blob.core.windows.net/<container>?<sas>", "User")
+[Environment]::SetEnvironmentVariable("AWS_REGION", "<optional region>", "User")
+[Environment]::SetEnvironmentVariable("AWS_DEFAULT_REGION", "<optional region>", "User")
+[Environment]::SetEnvironmentVariable("HTTPS_PROXY", "http://proxy.example:8080", "User")
+[Environment]::SetEnvironmentVariable("HTTP_PROXY", "http://proxy.example:8080", "User")
+[Environment]::SetEnvironmentVariable("ALL_PROXY", "http://proxy.example:8080", "User")
+```
+
+Open a new PowerShell window after setting persistent variables. In the current PowerShell process,
+use `$env:VARIABLE_NAME` as shown above.
 
 Objects keep their layout: `s3://my-bucket/data/2024/a.txt` becomes `<container>/data/2024/a.txt`.
 Each migration is recorded in a folder under `./runs`.
