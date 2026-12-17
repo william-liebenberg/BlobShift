@@ -355,16 +355,27 @@ test('coalescedOutput sends the writes of one redraw as one synchronized write',
   assert.equal(written.at(-1), 'x');
 });
 
-test('withCoalescedOutput gives the redrawing prompts the coalescing stream', async () => {
+test('withCoalescedOutput wraps ES module prompt namespaces', async () => {
   const { withCoalescedOutput } = await import('../src/ui/output.js');
-  const seen = {};
-  const prompts = { select: (o) => (seen.select = o), text: (o) => (seen.text = o), log: { warn() {} }, isCancel: () => false };
-  const wrapped = withCoalescedOutput(prompts, { write() {} });
-  wrapped.select({ message: 'm' });
-  wrapped.text({ message: 't', output: 'custom' });
-  assert.equal(seen.select.message, 'm');
-  assert.ok(seen.select.output, 'select got an output stream');
-  assert.equal(seen.text.output, 'custom', 'an explicit output wins');
+  const prompts = await import('./fixtures/prompt-namespace.js');
+  const originalSelect = prompts.select;
+  const originalText = prompts.text;
+  const written = [];
+  const wrapped = withCoalescedOutput(prompts, { write: (chunk) => written.push(chunk) });
+
+  assert.ok(Object.hasOwn(wrapped, 'select'), 'the wrapper defines its own select export');
+  assert.ok(Object.hasOwn(wrapped, 'text'), 'the wrapper defines its own text export');
+  assert.notEqual(wrapped.select, originalSelect);
+  assert.notEqual(wrapped.text, originalText);
+  assert.equal(wrapped.select({ message: 'm' }), 'selected');
+  await Promise.resolve();
+  assert.deepEqual(written, ['\x1b[?2026hframe-aframe-b\x1b[?2026l']);
+  assert.equal(wrapped.text({ message: 't', output: 'custom' }), 'typed');
+  assert.equal(prompts.calls.select.message, 'm');
+  assert.ok(prompts.calls.select.output, 'select got a coalescing stream');
+  assert.equal(prompts.calls.text.output, 'custom', 'an explicit output wins');
+  assert.equal(prompts.select, originalSelect, 'the original select export is unchanged');
+  assert.equal(prompts.text, originalText, 'the original text export is unchanged');
   assert.equal(wrapped.log, prompts.log);
   assert.equal(wrapped.isCancel, prompts.isCancel);
 });
